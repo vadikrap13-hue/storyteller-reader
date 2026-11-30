@@ -14,6 +14,7 @@ import {
   loadProgressFromServer,
   authHdr
 } from './http.js';
+import { recordPositionHistory, getPositionHistory } from './storage.js';
 import { cacheEpub, getCachedEpub, loadProgress, cacheAudio, getCachedAudio, clearBookCache, getCachedChapters, invalidateAudioCacheIfNeeded } from './storage.js';
 import { parseEpub, parseSmil, matchEpubChaptersToAudio, invalidateEpubCacheIfNeeded } from './epub.js';
 import { loadAudioChapter, setActive, onTimeUpdate, onAudioPlay, onAudioPause } from './audio.js';
@@ -36,6 +37,7 @@ export async function openBook(idx) {
   resetPlayer(); // clear player leak when switching books directly (no backToBooks)
   state.currentBook = book;
   state.bookId = book.uuid || book.id;
+  state._positionConfirmed = false; // до першого ▶ позицію не записуємо
   const bookId = state.bookId; // capture for race guards
 
   // Load asset folder for word-level transcriptions
@@ -236,6 +238,8 @@ export async function loadAudioManifest() {
     window.indexCharsBackground?.();
   } catch (e) {
     console.error('Audio manifest error:', e);
+    diagRestore({ result: 'exception', error: String(e && (e.stack || e.message) || e).slice(0, 400) });
+    showToast('⚠ Помилка завантаження книги — позицію не відновлено. Натисни, щоб відкрити «Де я був»', 'error', 12000, () => openPositionHistory());
     loadChapter(0, false);
   }
 }
@@ -317,58 +321,153 @@ export async function deleteBookDownload(bookId) {
   try { localStorage.removeItem(`dl_${bookId}`); } catch (_) {}
 }
 
+// ── Відновлення позиції ─────────────────────────────────────────────────────
+
+// Діагностика рішення restore: останні 10 записів у localStorage `_diag_restore`
+// (консоль планшета/телефона недоступна, тож причину треба мати в сховищі).
+function diagRestore(info) {
+  try {
+    const list = JSON.parse(localStorage.getItem('_diag_restore') || '[]');
+    list.unshift({
+      at: new Date().toISOString(),
+      book: state.bookId,
+      totalDuration: state.totalDuration,
+      audioChapters: state.audioChapters.length,
+      epubChapters: state.epubChapters.length,
+      ...info
+    });
+    localStorage.setItem('_diag_restore', JSON.stringify(list.slice(0, 10)));
+  } catch (_) {}
+}
+
 /**
- * Try to restore reading progress
+ * Абсолютний час книги → розділ EPUB + зсув у його аудіо.
+ * @param {number} absTime
+ * @param {number} [chapterIdxHint] - chapterIdx із локального запису (запасний шлях)
+ * @returns {{chIdx:number, offset:number}|{reason:string}}
+ */
+function locateAbsTime(absTime, chapterIdxHint = -1) {
+  if (!(absTime > 5)) return { reason: 'start-of-book' };
+  if (!(absTime < state.totalDuration)) return { reason: `beyond-total(${Math.round(state.totalDuration)})` };
+  for (let i = 0; i < state.audioChapters.length; i++) {
+    const ac = state.audioChapters[i];
+    if (absTime >= ac.startTime && absTime < ac.startTime + ac.duration) {
+      const chIdx = state.epubChapters.findIndex(ec => ec.audioChapterIdx === i);
+      if (chIdx >= 0) return { chIdx, offset: Math.max(0, absTime - ac.startTime) };
+    }
+  }
+  const ec = state.epubChapters[chapterIdxHint];
+  const ac = ec && ec.audioChapterIdx >= 0 ? state.audioChapters[ec.audioChapterIdx] : null;
+  if (ac) return { chIdx: chapterIdxHint, offset: Math.min(Math.max(0, absTime - ac.startTime), ac.duration || 0) };
+  return { reason: 'no-epub-chapter-for-audio' };
+}
+
+function describePosition(loc) {
+  const meta = state.chapters.find(c => c.epubChapterIdx === loc.chIdx);
+  return `${meta?.label || 'розділ ?'} · ${fmtTime(loc.offset)}`;
+}
+
+/**
+ * Try to restore reading progress.
+ * Кандидати — серверний і локальний записи; найсвіжіший першим, при невдачі —
+ * наступний. Обидва спершу знімаються в історію позицій, щоб жоден подальший
+ * запис не міг їх знищити. Невдача не тиха: тост + запис у `_diag_restore`.
  * @returns {boolean}
  */
 export async function tryRestoreProgress() {
-  if (!state.audioChapters.length) return false;
+  if (!state.audioChapters.length) {
+    diagRestore({ result: 'no-audio-chapters' });
+    return false;
+  }
 
-  const localSaved = localStorage.getItem(`prog_${state.bookId}`);
   let localProgress = null;
-
-  if (localSaved) {
-    try {
-      localProgress = JSON.parse(localSaved);
-    } catch (e) {
-      console.warn(e);
-    }
+  try {
+    localProgress = JSON.parse(localStorage.getItem(`prog_${state.bookId}`));
+  } catch (e) {
+    console.warn(e);
   }
-
   const serverProgress = await loadProgressFromServer(state.bookId);
-  let bestProgress = localProgress;
 
-  if (serverProgress !== null && serverProgress.absTime > 0) {
-    const localTs = localProgress?.savedAt || 0;
-    const serverTs = serverProgress.timestamp || 0;
-    // Pick the freshest record by wall-clock; if no local record, always use server
-    if (!localProgress || serverTs > localTs) {
-      bestProgress = { absTime: serverProgress.absTime, chapterIdx: -1, sentenceIdx: -1 };
-    }
+  if (localProgress) recordPositionHistory(state.bookId, localProgress, 'local');
+  if (serverProgress) {
+    recordPositionHistory(state.bookId,
+      { absTime: serverProgress.absTime, chapterIdx: -1, savedAt: serverProgress.timestamp }, 'server');
   }
 
-  if (bestProgress && bestProgress.absTime > 5 && bestProgress.absTime < state.totalDuration) {
-    let chIdx = 0;
-    for (let i = 0; i < state.audioChapters.length; i++) {
-      if (bestProgress.absTime >= state.audioChapters[i].startTime &&
-          bestProgress.absTime < state.audioChapters[i].startTime + state.audioChapters[i].duration) {
-        chIdx = state.epubChapters.findIndex(ec => ec.audioChapterIdx === i);
-        if (chIdx >= 0) {
-          bestProgress.chapterIdx = chIdx;
-          break;
-        }
-      }
-    }
+  // Локальний першим: sort стабільний, тож за рівного часу виграє локальний (як і раніше).
+  const cands = [];
+  if (localProgress?.absTime > 0) {
+    cands.push({ src: 'local', absTime: localProgress.absTime, ts: localProgress.savedAt || 0, hint: localProgress.chapterIdx ?? -1 });
+  }
+  if (serverProgress?.absTime > 0) {
+    cands.push({ src: 'server', absTime: serverProgress.absTime, ts: serverProgress.timestamp || 0, hint: -1 });
+  }
+  cands.sort((a, b) => b.ts - a.ts);
 
-    if (bestProgress.chapterIdx >= 0 && bestProgress.chapterIdx < state.epubChapters.length) {
-      const ac = state.audioChapters[state.epubChapters[bestProgress.chapterIdx].audioChapterIdx];
-      const offset = ac ? Math.max(0, bestProgress.absTime - ac.startTime) : 0;
-      loadChapter(bestProgress.chapterIdx, false, offset);
-      return true;
+  const tried = [];
+  for (const c of cands) {
+    const loc = locateAbsTime(c.absTime, c.hint);
+    tried.push({ src: c.src, absTime: c.absTime, ts: c.ts, hint: c.hint, ...(loc.reason ? { reason: loc.reason } : { chIdx: loc.chIdx }) });
+    if (loc.reason) continue;
+    diagRestore({ result: 'restored', used: c.src, tried });
+    loadChapter(loc.chIdx, false, loc.offset);
+    if (c !== cands[0] && cands[0].absTime > 5) {
+      showToast(`⚠ Найсвіжіша позиція (${cands[0].src}) не відкрилась — взято ${c.src}. Перевір «Де я був»`, 'error', 10000, () => openPositionHistory());
     }
+    return true;
   }
 
+  diagRestore({ result: cands.length ? 'failed' : 'no-saved-position', tried });
+  if (cands.some(c => c.absTime > 5)) {
+    showToast('⚠ Не вдалося відновити позицію — книга з початку. Натисни, щоб відкрити «Де я був»', 'error', 12000, () => openPositionHistory());
+  }
   return false;
+}
+
+/**
+ * «Де я був» — список збережених точок поточної книги; тап = перейти.
+ * Перехід НЕ записує позицію: запишеться з першим ▶ (як і будь-яке відкриття).
+ */
+export function openPositionHistory() {
+  if (!state.bookId || !state.audioChapters.length) {
+    showToast('Спершу відкрий книгу');
+    return;
+  }
+  document.getElementById('pos-history-overlay')?.remove();
+  const list = getPositionHistory(state.bookId);
+  const srcLabel = { live: 'слухав', local: 'пристрій', server: 'сервер' };
+
+  const overlay = document.createElement('div');
+  overlay.id = 'pos-history-overlay';
+  overlay.style.cssText = 'position:fixed;inset:0;z-index:10000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px;';
+  const box = document.createElement('div');
+  box.style.cssText = 'background:var(--surface,var(--bg,#222));color:var(--text,#eee);border-radius:14px;max-width:460px;width:100%;max-height:80vh;overflow:auto;padding:16px;box-shadow:0 10px 40px rgba(0,0,0,.4);';
+  const rows = list.map((e, i) => {
+    const loc = locateAbsTime(e.absTime, e.chapterIdx);
+    const when = new Date(e.savedAt).toLocaleString('uk-UA', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
+    const what = loc.reason ? `${Math.round(e.absTime)} с (розділ не знайдено)` : describePosition(loc);
+    return `<button data-i="${i}" ${loc.reason ? 'disabled' : ''} style="display:block;width:100%;text-align:left;margin:6px 0;padding:10px 12px;border-radius:10px;border:1px solid var(--border,#444);background:transparent;color:inherit;font-size:14px;cursor:pointer;">
+      <div>${esc(what)}</div>
+      <div style="font-size:12px;opacity:.65;margin-top:2px;">${esc(when)} · ${esc(srcLabel[e.src] || e.src)}</div>
+    </button>`;
+  }).join('');
+  box.innerHTML = `<div style="font-weight:600;font-size:16px;margin-bottom:8px;">🕘 Де я був</div>
+    ${rows || '<div style="opacity:.7;padding:8px 0;">Історії поки немає</div>'}
+    <button data-close style="margin-top:10px;padding:8px 14px;border-radius:10px;border:1px solid var(--border,#444);background:transparent;color:inherit;">Закрити</button>`;
+  overlay.appendChild(box);
+  overlay.addEventListener('click', ev => {
+    if (ev.target === overlay || ev.target.closest('[data-close]')) { overlay.remove(); return; }
+    const btn = ev.target.closest('button[data-i]');
+    if (!btn) return;
+    const e = list[+btn.dataset.i];
+    const loc = e && locateAbsTime(e.absTime, e.chapterIdx);
+    if (!loc || loc.reason) return;
+    overlay.remove();
+    window.closeAllPanels?.();
+    loadChapter(loc.chIdx, false, loc.offset);
+    showToast('Перейшов. Натисни ▶ — і позиція збережеться', 'default', 5000);
+  });
+  document.body.appendChild(overlay);
 }
 
 /**
@@ -412,9 +511,11 @@ export function loadChapter(epubChIdx, autoplay = true, startAtOverride = undefi
     textContent.classList.add('loading');
   }
 
-  const startAt = startAtOverride !== undefined
-    ? startAtOverride
-    : (ec.sentences[0]?.clipBegin || 0);
+  // A fresh chapter plays its audio file from 0. sentences[0] is NOT the
+  // chapter start: parseEpub skips texts shorter than 3 chars, so a heading
+  // like "20" (SMIL s0 = 0–2 s, narrator says "Chapter twenty") is dropped and
+  // starting at sentences[0].clipBegin cut the spoken heading (Book 5, 2026-10).
+  const startAt = startAtOverride !== undefined ? startAtOverride : 0;
 
   let startBlockIdx = 0;
   for (let i = 0; i < state.walkingBlocks.length; i++) {
@@ -862,13 +963,13 @@ export function renderText(scrollToTop = true, startBlockIdx) {
     // so no separate measure step is needed here.
     document.fonts.ready.then(() => {
       requestAnimationFrame(() => requestAnimationFrame(() => {
-        _indexWordPages();
-        _snapToActive(false);
+        // Initial render follows the restored reading position absolutely.
+        window.restorePageBySentence?.(false, true);
         inner.querySelectorAll('img').forEach(img => {
           if (img.complete) return;
           img.addEventListener('load', () => {
-            _indexWordPages();
-            _snapToActive(false);
+            // A later image reflow must not pull an active spread backward.
+            window.restorePageBySentence?.(false);
           }, { once: true });
         });
       }));
@@ -1356,6 +1457,9 @@ window.authHdr = () => ({ 'Authorization': `Bearer ${state.token}`, 'Content-Typ
 
 let _currentPage = 0;
 let _wordPages = new WeakMap();
+let _wordPageLayoutEpoch = 0;
+const _wordFollow = { chapterIdx: null, layoutEpoch: -1, lastTimelineIdx: -1 };
+let _pageSeekPending = false;
 
 function _getInner() { return document.getElementById('text-inner'); }
 
@@ -1388,6 +1492,7 @@ function _indexWordPages() {
     pages.set(word, page);
   });
   _wordPages = pages;
+  _wordPageLayoutEpoch++;
 }
 
 function _updatePageNumEl(total) {
@@ -1408,30 +1513,36 @@ function _applyPage(page, animate) {
   _updatePageNumEl(total);
 }
 
-function _snapToActive(animate, preferredEl) {
-  if (state.mode !== 'reading') return;
-  const inner = _getInner();
-  if (!inner) return;
-  const stride = _pageStride(inner);
-  const total  = _totalPages(inner, stride);
-  const idx = state.activeIdx >= 0 ? state.activeIdx : 0;
-  const el  = (preferredEl && inner.contains(preferredEl) ? preferredEl : null)
-    || document.querySelector('.word.active')
-    || document.getElementById(`s${idx}`)
-    || document.querySelector('.text-sentence');
-  if (!el) { _applyPage(0, false); return; }
+function _pageForElement(el, inner = _getInner()) {
+  if (!inner || !el) return 0;
   const indexedPage = _wordPages.get(el);
-  if (indexedPage !== undefined) {
-    _applyPage(indexedPage, animate);
-    return;
-  }
-  // Sentence-only fallback is used before word timestamps become available.
+  if (indexedPage !== undefined) return indexedPage;
+  const stride = _pageStride(inner);
+  const total = _totalPages(inner, stride);
   const layoutX = el.getBoundingClientRect().left - inner.getBoundingClientRect().left;
-  _applyPage(Math.max(0, Math.min(Math.floor(layoutX / stride), total - 1)), animate);
+  return Math.max(0, Math.min(Math.floor(layoutX / stride), total - 1));
+}
+
+// The only policy gateway for pages changed by the audio engine. Continuous
+// playback is forward-only; a resize/reflow follows that same rule. An explicit
+// seek or resume is allowed to position the page absolutely.
+function _followAudioPage(page, animate, absolute = false) {
+  if (!Number.isInteger(page)) return;
+  const mayMoveBackward = absolute || _pageSeekPending;
+  _pageSeekPending = false;
+  if (mayMoveBackward) {
+    if (page !== _currentPage) _applyPage(page, animate);
+  } else if (page > _currentPage) {
+    _applyPage(page, animate);
+  }
 }
 
 export function resetPageState() {
   _currentPage = 0;
+  _wordFollow.chapterIdx = null;
+  _wordFollow.layoutEpoch = -1;
+  _wordFollow.lastTimelineIdx = -1;
+  _pageSeekPending = false;
   const inner = _getInner();
   if (inner) { inner.style.transition = 'none'; inner.style.transform = 'translateX(0)'; }
   _updatePageNumEl(1);
@@ -1458,9 +1569,45 @@ window.updatePageNum = () => _updatePageNumEl();
 
 // Called from ResizeObserver, settings (font/column changes), and chapter open.
 // pageStride is derived live each call, so just re-snap to the active sentence.
-window.restorePageBySentence = (animate) => {
+window.restorePageBySentence = (animate, absolute = false) => {
   _indexWordPages();
-  _snapToActive(animate ?? false);
+  const inner = _getInner();
+  const idx = state.activeIdx >= 0 ? state.activeIdx : 0;
+  const el = inner?.querySelector('.word.active')
+    || document.getElementById(`s${idx}`)
+    || inner?.querySelector('.text-sentence');
+  if (!el) return;
+  _followAudioPage(_pageForElement(el, inner), animate ?? false, absolute);
+};
+
+window.beginReadingPageSeek = () => {
+  _pageSeekPending = true;
+  _wordFollow.lastTimelineIdx = -1;
+};
+
+// Follow a long sentence across a page boundary without measuring layout while
+// audio plays. The prebuilt map is stable for one layout epoch. Continuous
+// playback is monotonic: only a higher page may be applied. The native seeking
+// event, rather than a timing heuristic, enables an explicit backward move.
+window._followPageToWord = (word, timelineIdx) => {
+  const audio = getAudioElement();
+  if (!audio || audio.paused || state.mode !== 'reading') return;
+  const page = _wordPages.get(word);
+  if (!Number.isInteger(page) || !Number.isInteger(timelineIdx)) return;
+
+  const newContext = _wordFollow.chapterIdx !== state.currentChapterIdx
+    || _wordFollow.layoutEpoch !== _wordPageLayoutEpoch;
+  if (newContext) {
+    _wordFollow.chapterIdx = state.currentChapterIdx;
+    _wordFollow.layoutEpoch = _wordPageLayoutEpoch;
+    _wordFollow.lastTimelineIdx = -1;
+  }
+
+  const seekPending = _pageSeekPending;
+  if (!seekPending && timelineIdx <= _wordFollow.lastTimelineIdx) return;
+  _followAudioPage(page, true, seekPending);
+
+  _wordFollow.lastTimelineIdx = timelineIdx;
 };
 
 // Called by audio.js on every new active sentence while playing.
@@ -1478,17 +1625,19 @@ window._syncPageToSentence = (el) => {
 
   const unverifiedIdx = _unverifiedSystemSentenceIdx(el);
   if (unverifiedIdx >= 0) {
-    // Show the first unverified System card, then keep that page stable while
-    // approximate SMIL slices advance through its neighbouring short labels.
-    if (state._systemPageHold?.chapterIdx === state.currentChapterIdx) return;
+    // Avoid jitter while the same unverified card is being refined, but never
+    // keep an entire chapter pinned to its first System notification. The old
+    // chapter-only guard made playback continue off-screen until pause/play.
+    if (state._systemPageHold?.chapterIdx === state.currentChapterIdx
+        && state._systemPageHold.startIdx === unverifiedIdx) return;
     state._systemPageHold = { chapterIdx: state.currentChapterIdx, startIdx: unverifiedIdx };
-    _snapToActive(false, el);
+    _followAudioPage(_pageForElement(el), false);
     return;
   }
 
   // A normal or ASR-confirmed System sentence releases the temporary hold.
   state._systemPageHold = null;
-  _snapToActive(false, el);  // only reads immutable word→page data while audio plays
+  _followAudioPage(_pageForElement(el), false);
 };
 
 // ── DOM init ──────────────────────────────────────────────────────────────────
@@ -1500,8 +1649,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const ro = new ResizeObserver(debounce(() => {
     updatePlayerHeightVar();
     if (state.mode === 'reading') {
-      _indexWordPages();
-      _snapToActive(false);  // pageStride is recomputed live from clientWidth
+      window.restorePageBySentence?.(false);
     }
   }, 150));
   ro.observe(c);

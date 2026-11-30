@@ -270,6 +270,10 @@ function audioCacheFingerprint(href, duration) {
 // force=true — обійти 10с-тротлінг і ОДРАЗУ синхронізувати на сервер (пауза/вихід).
 export function saveProgress(force = false) {
   if (!state.bookId) return;
+  // Поки в цій сесії книги не було реального відтворення — нічого не писати.
+  // Інцидент 2026-09-24: відновлення позиції тихо впало на розділ 1, а
+  // вихід у бібліотеку (force-save) затер єдину копію і локально, і на сервері.
+  if (!state._positionConfirmed) return;
 
   const audio = getAudioElement();
   const ac = state.audioChapters[state.currentAudioChIdx];
@@ -295,6 +299,7 @@ export function saveProgress(force = false) {
   } catch (e) {
     console.warn(e);
   }
+  recordPositionHistory(state.bookId, progressData, 'live');
 
   // Also save to server (throttled, unless forced)
   const now = Date.now();
@@ -302,6 +307,46 @@ export function saveProgress(force = false) {
     state._lastServerSave = now;
     const currentHref = ac.href || '';
     serverSaveProgress(state.bookId, absTime, state.totalDuration, currentHref);
+  }
+}
+
+// ── Історія позицій ─────────────────────────────────────────────────────────
+// Страховка від втрати місця: до POS_HIST_MAX точок на книгу (найновіша перша).
+// Живе збереження оновлює точку, що лежить ближче POS_HIST_NEAR с від нього
+// (слухаєш далі — точка «їде» разом із тобою); стрибок далі — нова точка.
+// Знімки при відкритті (local/server) лише додаються, якщо такої точки ще нема.
+const POS_HIST_MAX = 20;
+const POS_HIST_NEAR = 300;
+
+export function getPositionHistory(bookId) {
+  try {
+    const list = JSON.parse(localStorage.getItem(`poshist_${bookId}`));
+    return Array.isArray(list) ? list : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+export function recordPositionHistory(bookId, prog, src) {
+  if (!bookId || !prog || !(prog.absTime > 5)) return;
+  const list = getPositionHistory(bookId);
+  const entry = {
+    absTime: prog.absTime,
+    chapterIdx: prog.chapterIdx ?? -1,
+    savedAt: prog.savedAt || Date.now(),
+    src
+  };
+  const near = list.findIndex(e => Math.abs(e.absTime - entry.absTime) < POS_HIST_NEAR);
+  if (near >= 0) {
+    if (src !== 'live') return;
+    list.splice(near, 1);
+  }
+  list.unshift(entry);
+  list.sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0));
+  try {
+    localStorage.setItem(`poshist_${bookId}`, JSON.stringify(list.slice(0, POS_HIST_MAX)));
+  } catch (e) {
+    console.warn(e);
   }
 }
 

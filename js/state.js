@@ -179,7 +179,8 @@ export function resetBook() {
     chapters: [],
     currentChapterIdx: -1,
     currentAudioChIdx: -1,
-    sentences: []
+    sentences: [],
+    _positionConfirmed: false
   };
   state.book = book;
   Object.assign(state, book);

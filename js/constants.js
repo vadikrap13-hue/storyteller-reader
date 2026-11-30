@@ -6,9 +6,9 @@ export const EPUB_CACHE_VERSION = 10;
 // Audio blobs must be invalidated independently of EPUB parsing.  The cache
 // used to store a bare Blob by EPUB chapter index, so a corrected chapter map
 // could still replay the old file from IndexedDB.
-// v2: purge blobs fetched while the server-side transcoding cache contained
-// colliding alignment artifacts (a short intro under a chapter cache key).
-export const AUDIO_CACHE_VERSION = 2;
+// v4: deploy integrity recovery for a blob that carries the right cache key
+// but has the wrong media bytes.
+export const AUDIO_CACHE_VERSION = 4;
 
 // Default settings
 export const DEFAULT_FONT_SIZE = 21;

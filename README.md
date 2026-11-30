@@ -11,6 +11,12 @@ A synchronized audiobook reader: the text highlights **word by word, karaoke-sty
 - **Gesture controls** — swipe navigation, tap zones for play/pause and paging
 - **Encrypted credential storage** — the LLM API key and session token are AES-GCM encrypted at rest (WebCrypto, non-extractable master key in IndexedDB), never stored as plaintext
 - **Sleep timer**, per-book progress sync, configurable themes and typography
+- **Position safety** — progress is not written until real playback has happened in the
+  session (a failed restore once fell back to chapter 1 and the exit-save overwrote the only
+  copy, locally and on the server); a per-book history of the last 20 positions (🕘 "where
+  was I") lets you jump back after any accident
+- **Monotonic page follower** — the karaoke page only moves backward after an explicit
+  seek; stale or out-of-order word samples are rejected instead of flipping the spread back
 - **Exact-arithmetic pagination** — column layout computed analytically instead of via `getClientRects()`, which returns per-word rects and breaks column measurement (hard-won lesson)
 
 ## Screenshots

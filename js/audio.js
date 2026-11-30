@@ -7,7 +7,7 @@ import { showToast, fmtTime, throttle, isInViewport } from './utils.js';
 import { SPEEDS } from './constants.js';
 import { getAudioUrl, authHdr, getBookAssetFolder, loadTranscription } from './http.js';
 import { checkSleepTimer, stopSleepTimer, updateSleepTimerDisplay } from './sleep.js';
-import { saveProgress, getCachedAudio } from './storage.js';
+import { saveProgress, getCachedAudio, removeCachedAudio } from './storage.js';
 import { updateBookmarkBtn } from './panels.js';
 
 
@@ -115,11 +115,13 @@ export function loadAudioChapter(audioChIdx, startAt = 0, autoplay = false, epub
   const loadWords = (folder) => {
     if (!folder) return;
 
-    // Build candidate transcription filenames (try multiple naming patterns)
-    const candidates = [audioFilename];
-    if (ec?.audioEpubFile && ec.audioEpubFile !== audioFilename) {
-      candidates.push(ec.audioEpubFile);
-    }
+    // A transcription belongs to the audio reference embedded in the aligned
+    // EPUB. The runtime href can be a differently named backend/cache segment.
+    // Prefer EPUB provenance so a stale same-name cache transcript cannot win.
+    const epubAudioFilename = ec?.audioEpubFile?.split('/').pop().split('?')[0] || '';
+    const candidates = [];
+    if (epubAudioFilename) candidates.push(epubAudioFilename);
+    if (!candidates.includes(audioFilename)) candidates.push(audioFilename);
     const ext = audioFilename.includes('.') ? audioFilename.split('.').pop() : '';
     // Swap AAAAA-BBBBB → BBBBB-AAAAA
     const m = audioFilename.match(/^(\d+)-(\d+)/);
@@ -127,13 +129,18 @@ export function loadAudioChapter(audioChIdx, startAt = 0, autoplay = false, epub
       const swapped = m[2] + '-' + m[1] + (ext ? '.' + ext : '');
       if (!candidates.includes(swapped)) candidates.push(swapped);
     }
-    if (ec?.audioEpubFile) {
-      const m2 = ec.audioEpubFile.match(/^(\d+)-(\d+)/);
+    if (epubAudioFilename) {
+      const m2 = epubAudioFilename.match(/^(\d+)-(\d+)/);
       if (m2) {
-        const swapped2 = m2[2] + '-' + m2[1] + '.' + (ec.audioEpubFile.split('.').pop() || ext);
+        const swapped2 = m2[2] + '-' + m2[1] + '.' + (epubAudioFilename.split('.').pop() || ext);
         if (!candidates.includes(swapped2)) candidates.push(swapped2);
       }
     }
+
+    const expectedTimelineEnd = state.sentences.reduce((maxEnd, sentence) => {
+      const end = Number(sentence?.clipEnd);
+      return Number.isFinite(end) ? Math.max(maxEnd, end) : maxEnd;
+    }, 0);
 
     const tryLoad = (idx) => {
       if (idx >= candidates.length) {
@@ -144,7 +151,19 @@ export function loadAudioChapter(audioChIdx, startAt = 0, autoplay = false, epub
         if (loadId !== _chapterLoadCounter) return;
         if (data && data.timeline) {
           const words = data.timeline.filter(t => t.type === 'word');
-          if (words.length > 20) {
+          const actualTimelineEnd = words.reduce((maxEnd, word) => {
+            const end = Number(word?.endTime);
+            return Number.isFinite(end) ? Math.max(maxEnd, end) : maxEnd;
+          }, 0);
+          const grosslyShort = expectedTimelineEnd >= 30
+            && actualTimelineEnd < expectedTimelineEnd * 0.5;
+          if (grosslyShort) {
+            console.warn(
+              `loadWords: rejected ${candidates[idx]} — transcript ends at ${actualTimelineEnd.toFixed(1)}s, `
+              + `chapter text reaches ${expectedTimelineEnd.toFixed(1)}s`
+            );
+          }
+          if (words.length > 20 && !grosslyShort) {
             state.wordTimeline = words;
             state.wordTimelineLoaded = true;
             console.log(`Word timestamps loaded: ${words.length} words for chapter ${audioChIdx} (file=${candidates[idx]})`);
@@ -183,17 +202,40 @@ export function loadAudioChapter(audioChIdx, startAt = 0, autoplay = false, epub
     });
   }
 
+  let integrityRetry = false;
   const doSeekAndPlay = () => {
     if (loadId !== _chapterLoadCounter) return; // race-guard: глава вже змінилась
     document.getElementById('text-content')?.classList.remove('loading');
     audio.playbackRate = SPEEDS[state.speedIdx];
     const realDuration = audio.duration;
 
-    // Fallback check for short audio (likely wrong file)
-    if (realDuration > 0 && !state.fallbackTried && ec.duration > 30 && realDuration < ec.duration * 0.5) {
-      state.fallbackTried = true;
-      state.fallbackChapterIdx = epubChIdx;
-      attemptUniversalFallback(epubChIdx, startAt, autoplay);
+    // A matching href/duration fingerprint is not proof that an IndexedDB Blob
+    // contains that chapter. If it is materially shorter, discard the Blob and
+    // force the authenticated browser path to obtain the server file. Never
+    // accept the same short response or silently advance to the next chapter.
+    if (realDuration > 0 && ec.duration > 30 && realDuration < ec.duration * 0.5) {
+      if (integrityRetry) {
+        audio.pause();
+        audio.removeAttribute('src');
+        audio.load();
+        document.getElementById('text-content')?.classList.remove('loading');
+        showToast('⚠️ Аудіо не відповідає розділу. Завантажте книгу ще раз онлайн.');
+        return;
+      }
+      integrityRetry = true;
+      removeCachedAudio(state.bookId, cacheIdx).finally(() => {
+        if (loadId !== _chapterLoadCounter) return;
+        if (audio._cacheUrl) {
+          URL.revokeObjectURL(audio._cacheUrl);
+          audio._cacheUrl = null;
+        }
+        // The query makes an intermediary cache revalidate; the backend route
+        // resolves the same manifest filename and ignores this cache-buster.
+        const sep = fullUrl.includes('?') ? '&' : '?';
+        audio.addEventListener('loadedmetadata', doSeekAndPlay, { once: true });
+        audio.src = `${fullUrl}${sep}integrity_retry=${Date.now()}`;
+        audio.load();
+      });
       return;
     }
 
@@ -248,6 +290,8 @@ export function togglePlay() {
  * Handle audio play event
  */
 export function onAudioPlay() {
+  // Реальне відтворення в цій сесії — лише відтепер saveProgress має право писати.
+  state._positionConfirmed = true;
   updatePlayButton(true);
   startProgressLoop();
   state.readingSessionStart = Date.now();
@@ -265,7 +309,7 @@ export function onAudioPlay() {
     // In reading mode: snap to active sentence's page immediately.
     // rAF ensures layout is committed before getBoundingClientRect fires.
     document.getElementById('reader-screen')?.classList.add('reading-focus');
-    requestAnimationFrame(() => window.restorePageBySentence?.(true));
+    requestAnimationFrame(() => window.restorePageBySentence?.(true, true));
   }
 }
 

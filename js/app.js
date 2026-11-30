@@ -2,21 +2,21 @@
 // Coordinates all modules and manages global dependencies
 
 import { secureGet } from './secureStore.js';
-import { state, loadPersistedState, setAudioElement, saveBookProgress, resetBook } from './state.js';
+import { state, loadPersistedState, setAudioElement, resetBook } from './state.js';
 import { runVerifier } from './verifier-ui.js';
 import { authHdr, fetchWithRetry, initFetchInterceptor } from './http.js';
 import { show as showScreen, openPanel as uiOpenPanel, closeAllPanels as uiCloseAllPanels, hideWordPopup, setDependencies, applyModeClass, showConfirm, closeConfirm } from './ui.js';
 import { doLogin, doLogout, doDemoLogin, installPWA, initAuth } from './auth.js';
 import { loadBooks as loadBooksFromApi, renderBooks, filterBooks, setViewMode, toggleViewMode, toggleBooks, setFolderState, setFilter, setSort, expandShelf, syncLibraryProgress, reconcileDownloadBadges } from './books.js';
-import { openBook, loadChapter, renderChapters, showBookEnd, renderText, getAuthorName, activateWalkingGestures, deactivateWalkingGestures, resetPageState, downloadBookOffline, deleteBookDownload } from './reader.js';
+import { openBook, loadChapter, renderChapters, showBookEnd, renderText, getAuthorName, activateWalkingGestures, deactivateWalkingGestures, resetPageState, downloadBookOffline, deleteBookDownload, openPositionHistory } from './reader.js';
 import { loadAudioChapter, togglePlay, prevSentence, nextSentence, sentenceTap, seekAudio, seekRel, setActive, onTimeUpdate as audioTimeUpdate, onAudioPlay, onAudioPause, requestWakeLock, releaseWakeLock } from './audio.js';
 import { openTranslate, selectTransSentence, resumeFromSelected, renderHistory, showHistoryDetail, addVocabFromSentence, addVocabWord, saveWord, toggleWordStatus, renderVocab, exportVocab } from './translate.js';
 import { renderBookmarks, jumpToBookmark, removeBookmark, updateBookmarkBtn, toggleBookmark, downloadChapter, downloadAllChapters, updateDlButtons, goChapter } from './panels.js';
 import { initSettings, initSpeedControl, changeFontSize, toggleTheme, setTheme, setAccentColor, setAccentByName, forceThemeStyles, updateSpeedBtn, buildSpeedSlider, setSpeedFromSlider, setFontFamily, markBookFinished, resetBookProgress, exportAllData, importAllData, setDialogueColor, setDialogueIntensity, setSystemColor, setSystemIntensity, updateApiProvider, refreshCacheDisplay, setColumns, setLineH, setParaGap, setWalkCurve, setWalkDepth, setDensity, setRadius, setAnimDur } from './settings.js';
 import { initGestures, toggleImmersive, exitImmersive } from './gestures.js';
 import { initSleepTimer } from './sleep.js';
-import { audioCacheSize } from './storage.js';
-import { getBookCoverUrl, saveProgressToServer as serverSaveProgress } from './http.js';
+import { audioCacheSize, saveProgress } from './storage.js';
+import { getBookCoverUrl } from './http.js';
 import { showToast, fmtTime, esc, safe, logToBuffer, getErrorLog, debounce } from './utils.js';
 import { STORAGE_KEYS, DEFAULT_FONT_SIZE, OLLAMA_ENDPOINT, OLLAMA_MODEL } from './constants.js';
 
@@ -231,6 +231,9 @@ export async function init() {
     _audioElement.addEventListener('timeupdate', safe(audioTimeUpdate, 'audio:timeupdate'));
     _audioElement.addEventListener('play', safe(onAudioPlay, 'audio:play'));
     _audioElement.addEventListener('pause', safe(onAudioPause, 'audio:pause'));
+    // Page navigation may move backward only after an explicit user/media seek.
+    // This is deliberately separate from noisy timeupdate cadence.
+    _audioElement.addEventListener('seeking', () => window.beginReadingPageSeek?.());
   }
 
   window.addEventListener('error', (e) => {
@@ -529,6 +532,7 @@ function setupEventListeners() {
     'set-chapter-art':    (el) => window.setChapterArt?.(el.dataset.value),
     'mark-finished':      () => markBookFinished(),
     'reset-progress':     () => resetBookProgress(),
+    'position-history':   () => openPositionHistory(),
     'export-data':        () => exportAllData(),
     'import-data':        () => importAllData(),
     // New panel controls (step 08/09)
@@ -996,38 +1000,6 @@ function renderStats() {
 }
 
 /**
- * Save current progress
- */
-// force=true — обійти 10с-тротлінг і ОДРАЗУ штовхнути позицію на сервер. Викликати
-// на межах сесії (пауза / згортання / вихід із книги), інакше остання позиція
-// лишалась тільки в localStorage цього пристрою й не синхронізувалась на інший.
-function saveProgress(force = false) {
-  if (!state.bookId || !_audioElement) return;
-
-  const ac = state.audioChapters[state.currentAudioChIdx];
-  const absTime = (ac && ac.startTime != null) ? (ac.startTime + _audioElement.currentTime) : _audioElement.currentTime;
-
-  const progressData = {
-    absTime,
-    chapterIdx: state.currentChapterIdx,
-    sentenceIdx: state.activeIdx,
-    totalDuration: state.totalDuration,
-    savedAt: Date.now()
-  };
-
-  saveBookProgress(state.bookId, progressData);
-
-  // Also save to server (throttled, unless forced)
-  if (ac) {
-    const now = Date.now();
-    if (force || !state._lastServerSave || now - state._lastServerSave > 10000) {
-      state._lastServerSave = now;
-      serverSaveProgress(state.bookId, absTime, state.totalDuration, ac.href || '');
-    }
-  }
-}
-
-/**
  * Update sentence progress bar
  */
 export function updateSentenceProgress() {
@@ -1107,20 +1079,22 @@ export function updateActiveWord() {
   for (let i = 0; i < tl.length; i++) {
     if (tl[i].startTime < clipBegin - 0.1) continue;
     if (tl[i].startTime > clipEnd + 0.1) break;
-    rangeWords.push(tl[i]);
+    // Keep the global timeline index. The page follower uses it to reject a
+    // stale/out-of-order word sample rather than moving a spread backwards.
+    rangeWords.push({ entry: tl[i], timelineIdx: i });
   }
   if (!rangeWords.length) return;
 
   let activeWordIdx = -1;
   for (let i = 0; i < rangeWords.length; i++) {
-    if (t >= rangeWords[i].startTime && t <= rangeWords[i].endTime) {
+    if (t >= rangeWords[i].entry.startTime && t <= rangeWords[i].entry.endTime) {
       activeWordIdx = i;
       break;
     }
   }
   if (activeWordIdx < 0) {
     for (let i = rangeWords.length - 1; i >= 0; i--) {
-      if (rangeWords[i].startTime <= t) {
+      if (rangeWords[i].entry.startTime <= t) {
         activeWordIdx = i;
         break;
       }
@@ -1144,12 +1118,11 @@ export function updateActiveWord() {
   setActiveWord(targetWord);
 
   if (wordChanged && state.mode === 'reading') {
-    window._syncPageToSentence?.(targetWord);
+    window._followPageToWord?.(targetWord, rangeWords[activeWordIdx].timelineIdx);
   }
 
   // NOTE: reading mode no longer does a per-word scrollLeft here. The page is
-  // positioned by transform on #text-inner (pagination), and the active word's
-  // PAGE is followed via _snapToActive. A native scrollLeft on #text-content
+  // positioned by transform on #text-inner (pagination). A native scrollLeft on #text-content
   // (which is overflow:hidden but still programmatically scrollable because the
   // columns overflow it) used to fight the transform: a word near the right edge
   // tripped scrollTo, shifting the text into a half-page "clipped both sides"
